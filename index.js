@@ -9,6 +9,7 @@ import {
   executeBkashPayment,
   isBkashConfigured,
   queryBkashPayment,
+  setBkashTokenStore,
 } from "./bkash.js";
 
 const app = express();
@@ -102,6 +103,10 @@ const orders = db.collection("orders");
 const favorites = db.collection("favorites");
 const reviews = db.collection("reviews");
 const transactions = db.collection("transactions");
+
+// Share the bKash token across server instances (grant calls are
+// rate-limited by bKash, and each Vercel instance has its own memory).
+setBkashTokenStore(db.collection("bkashTokens"));
 
 // ---------------------------------------------------------------------------
 // Vendor plan limits
@@ -1239,10 +1244,13 @@ async function startBkashPayment(req, orderId, order) {
   if (!isBkashConfigured()) {
     throw new Error("bKash is not configured on the server yet");
   }
+  // bKash wants a unique invoice number for every payment attempt,
+  // so a retry must not reuse the plain order id.
+  const invoiceNumber = `${orderId.toString()}-${Date.now().toString(36)}`;
   const payment = await createBkashPayment({
     amount: order.itemPrice,
-    invoiceNumber: orderId.toString(),
-    payerReference: order.customerId,
+    invoiceNumber,
+    payerReference: invoiceNumber,
     callbackURL: bkashCallbackURL(req),
   });
   await orders.updateOne(
@@ -1250,6 +1258,8 @@ async function startBkashPayment(req, orderId, order) {
     {
       $set: {
         bkashPaymentId: payment.paymentID,
+        bkashInvoiceNumber: invoiceNumber,
+        bkashLastError: null,
         paymentStatus: "pending",
         updatedAt: new Date(),
       },
@@ -1298,6 +1308,10 @@ app.get("/bkash/callback", async (req, res) => {
     res.redirect(`${clientUrl}/payment/bkash-result?status=${status}`);
 
   const { paymentID, status } = req.query;
+  console.log(
+    "bKash callback:",
+    JSON.stringify({ paymentID: paymentID || null, status: status || null }),
+  );
   if (!paymentID) return resultPage("failure");
 
   const order = await orders.findOne({ bkashPaymentId: paymentID });
@@ -1322,15 +1336,41 @@ app.get("/bkash/callback", async (req, res) => {
   // confirms the execute (or a Completed status from query) and the amount
   // and invoice number match this order.
   try {
-    let result = await executeBkashPayment(paymentID).catch(() => null);
+    let result = await executeBkashPayment(paymentID).catch((error) => {
+      console.error(
+        "bKash execute failed:",
+        error.statusCode || "",
+        error.message,
+      );
+      return { statusCode: error.statusCode || null, statusMessage: error.message };
+    });
     if (!result || result.transactionStatus !== "Completed") {
-      result = await queryBkashPayment(paymentID).catch(() => result);
+      result = await queryBkashPayment(paymentID).catch((error) => {
+        console.error(
+          "bKash query failed:",
+          error.statusCode || "",
+          error.message,
+        );
+        return result;
+      });
     }
+    console.log(
+      "bKash execute/query result:",
+      JSON.stringify({
+        statusCode: result?.statusCode ?? null,
+        statusMessage: result?.statusMessage ?? null,
+        transactionStatus: result?.transactionStatus ?? null,
+        amount: result?.amount ?? null,
+        merchantInvoiceNumber: result?.merchantInvoiceNumber ?? null,
+        hasTrxId: Boolean(result?.trxID),
+      }),
+    );
     const amountMatches =
       Number(result?.amount) === Number(order.itemPrice);
     const invoiceMatches =
       !result?.merchantInvoiceNumber ||
-      result.merchantInvoiceNumber === order._id.toString();
+      result.merchantInvoiceNumber ===
+        (order.bkashInvoiceNumber || order._id.toString());
 
     if (
       result?.transactionStatus === "Completed" &&
@@ -1353,7 +1393,22 @@ app.get("/bkash/callback", async (req, res) => {
 
     await orders.updateOne(
       { _id: order._id },
-      { $set: { paymentStatus: "failed", updatedAt: new Date() } },
+      {
+        $set: {
+          paymentStatus: "failed",
+          // Keep bKash's own reason on the order for debugging
+          // (status fields only — never tokens or secrets).
+          bkashLastError: {
+            statusCode: result?.statusCode ?? null,
+            statusMessage: result?.statusMessage ?? null,
+            transactionStatus: result?.transactionStatus ?? null,
+            amountMatches,
+            invoiceMatches,
+            at: new Date(),
+          },
+          updatedAt: new Date(),
+        },
+      },
     );
     return resultPage("failure");
   } catch (error) {
