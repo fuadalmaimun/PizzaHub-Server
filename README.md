@@ -106,3 +106,25 @@ Never share or commit your `.env` file. Keep all secret keys private.
 ---
 
 Made with ❤️ for PizzaHub.
+## bKash Sandbox Payment
+
+Customers can pay for an order with bKash (Tokenized Checkout, without
+agreement) or cash on delivery. Set these server environment variables
+(never commit real values):
+
+```bash
+BKASH_BASE_URL=https://tokenized.sandbox.bka.sh/v1.2.0-beta
+BKASH_APP_KEY=
+BKASH_APP_SECRET=
+BKASH_USERNAME=
+BKASH_PASSWORD=
+# Optional; defaults to <server-domain>/bkash/callback
+BKASH_CALLBACK_URL=
+CLIENT_URL=https://pizzahub-client.vercel.app
+```
+
+Flow: `POST /orders` with `paymentMethod: "bkash"` returns `bkashURL`;
+bKash redirects back to `GET /bkash/callback`, the server executes the
+payment and only then marks the order `paymentStatus: "paid"` with
+`bkashTrxId`. Unpaid bKash orders can retry via
+`POST /customer/orders/:id/bkash/pay`.

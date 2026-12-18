@@ -4,6 +4,12 @@ import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
 import nodemailer from "nodemailer";
 import Stripe from "stripe";
+import {
+  createBkashPayment,
+  executeBkashPayment,
+  isBkashConfigured,
+  queryBkashPayment,
+} from "./bkash.js";
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -1097,6 +1103,8 @@ app.get("/customer/orders", verifyToken, verifyCustomer, async (req, res) => {
 // গ্রাহককে একটি মেনু আইটেম অর্ডার করতে।
 app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
   const { itemId, deliveryDate, deliveryAddress, message } = req.body;
+  // "cod" = cash on delivery (old flow), "bkash" = pay now with bKash.
+  const paymentMethod = req.body.paymentMethod === "bkash" ? "bkash" : "cod";
 
   if (!ObjectId.isValid(itemId)) {
     return res.status(400).send({ message: "Invalid Menu Item" });
@@ -1145,6 +1153,8 @@ app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
     deliveryDate,
     deliveryAddress: deliveryAddress.trim(),
     message: message || "",
+    paymentMethod,
+    paymentStatus: "unpaid",
     status: "pending",
     statusHistory: [
       {
@@ -1182,10 +1192,174 @@ app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
   `,
   );
 
+  // bKash order: create the payment and give the client the bKash page URL.
+  // The order stays "unpaid" until bKash confirms in the callback below.
+  if (paymentMethod === "bkash") {
+    try {
+      const payment = await startBkashPayment(req, result.insertedId, order);
+      return res.status(201).send({
+        ...order,
+        _id: result.insertedId,
+        paymentStatus: "pending",
+        bkashPaymentId: payment.paymentID,
+        bkashURL: payment.bkashURL,
+      });
+    } catch (error) {
+      console.error("bKash create payment failed:", error.message);
+      return res.status(201).send({
+        ...order,
+        _id: result.insertedId,
+        bkashURL: null,
+        message:
+          "Order placed, but bKash payment could not start. You can pay from My Orders.",
+      });
+    }
+  }
+
   res.status(201).send({
     ...order,
     _id: result.insertedId,
   });
+});
+
+// ---------------------------------------------------------------------------
+// bKash payment (sandbox) — customer pays for an order with bKash.
+// ---------------------------------------------------------------------------
+
+// Where bKash sends the customer back after paying / cancelling.
+function bkashCallbackURL(req) {
+  if (process.env.BKASH_CALLBACK_URL) return process.env.BKASH_CALLBACK_URL;
+  const host = req.headers["x-forwarded-host"] || req.headers.host;
+  const proto = req.headers["x-forwarded-proto"] || "https";
+  return `${proto}://${host}/bkash/callback`;
+}
+
+// Creates a bKash payment for an order and saves the payment id on it.
+async function startBkashPayment(req, orderId, order) {
+  if (!isBkashConfigured()) {
+    throw new Error("bKash is not configured on the server yet");
+  }
+  const payment = await createBkashPayment({
+    amount: order.itemPrice,
+    invoiceNumber: orderId.toString(),
+    payerReference: order.customerId,
+    callbackURL: bkashCallbackURL(req),
+  });
+  await orders.updateOne(
+    { _id: orderId },
+    {
+      $set: {
+        bkashPaymentId: payment.paymentID,
+        paymentStatus: "pending",
+        updatedAt: new Date(),
+      },
+    },
+  );
+  return payment;
+}
+
+// Pay (or retry paying) for an unpaid bKash order from My Orders.
+app.post(
+  "/customer/orders/:id/bkash/pay",
+  verifyToken,
+  verifyCustomer,
+  async (req, res) => {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ message: "Invalid Order" });
+    }
+    const order = await orders.findOne({
+      _id: new ObjectId(req.params.id),
+      customerId: req.user._id.toString(),
+    });
+    if (!order) {
+      return res.status(404).send({ message: "Order Not Found" });
+    }
+    if (order.paymentStatus === "paid") {
+      return res.status(400).send({ message: "This order is already paid" });
+    }
+    try {
+      const payment = await startBkashPayment(req, order._id, order);
+      res.send({ bkashURL: payment.bkashURL, bkashPaymentId: payment.paymentID });
+    } catch (error) {
+      console.error("bKash retry payment failed:", error.message);
+      res.status(502).send({
+        message: "bKash payment could not start. Please try again.",
+      });
+    }
+  },
+);
+
+// bKash redirects the customer here: ?paymentID=...&status=success|failure|cancel
+app.get("/bkash/callback", async (req, res) => {
+  const clientUrl = (
+    process.env.CLIENT_URL || "https://pizzahub-client.vercel.app"
+  ).replace(/\/$/, "");
+  const resultPage = (status) =>
+    res.redirect(`${clientUrl}/payment/bkash-result?status=${status}`);
+
+  const { paymentID, status } = req.query;
+  if (!paymentID) return resultPage("failure");
+
+  const order = await orders.findOne({ bkashPaymentId: paymentID });
+  if (!order) return resultPage("failure");
+  if (order.paymentStatus === "paid") return resultPage("success");
+
+  // Customer cancelled or the payment failed: order stays unpaid.
+  if (status !== "success") {
+    await orders.updateOne(
+      { _id: order._id },
+      {
+        $set: {
+          paymentStatus: status === "cancel" ? "cancelled" : "failed",
+          updatedAt: new Date(),
+        },
+      },
+    );
+    return resultPage(status === "cancel" ? "cancelled" : "failure");
+  }
+
+  // Success callback only means "now execute". Mark paid only after bKash
+  // confirms the execute (or a Completed status from query) and the amount
+  // and invoice number match this order.
+  try {
+    let result = await executeBkashPayment(paymentID).catch(() => null);
+    if (!result || result.transactionStatus !== "Completed") {
+      result = await queryBkashPayment(paymentID).catch(() => result);
+    }
+    const amountMatches =
+      Number(result?.amount) === Number(order.itemPrice);
+    const invoiceMatches =
+      !result?.merchantInvoiceNumber ||
+      result.merchantInvoiceNumber === order._id.toString();
+
+    if (
+      result?.transactionStatus === "Completed" &&
+      amountMatches &&
+      invoiceMatches
+    ) {
+      await orders.updateOne(
+        { _id: order._id },
+        {
+          $set: {
+            paymentStatus: "paid",
+            bkashTrxId: result.trxID || null,
+            paidAt: new Date(),
+            updatedAt: new Date(),
+          },
+        },
+      );
+      return resultPage("success");
+    }
+
+    await orders.updateOne(
+      { _id: order._id },
+      { $set: { paymentStatus: "failed", updatedAt: new Date() } },
+    );
+    return resultPage("failure");
+  } catch (error) {
+    console.error("bKash callback failed:", error.message);
+    return resultPage("failure");
+  }
 });
 
 // Cancel Customer Pending Order
