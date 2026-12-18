@@ -1318,13 +1318,40 @@ app.get("/bkash/callback", async (req, res) => {
   if (!order) return resultPage("failure");
   if (order.paymentStatus === "paid") return resultPage("success");
 
-  // Customer cancelled or the payment failed: order stays unpaid.
+  // Customer cancelled or the payment failed on the bKash page: order
+  // stays unpaid. Query bKash once so the exact reason (status fields
+  // only) is logged and stored on the order for debugging. Per bKash
+  // docs, execute must only be called after a success callback.
   if (status !== "success") {
+    const queryResult = await queryBkashPayment(paymentID).catch((error) => {
+      console.error("bKash query failed:", error.statusCode || "", error.message);
+      return {
+        statusCode: error.statusCode || null,
+        statusMessage: error.message,
+      };
+    });
+    console.log(
+      "bKash failure callback query result:",
+      JSON.stringify({
+        callbackStatus: status || null,
+        statusCode: queryResult?.statusCode ?? null,
+        statusMessage: queryResult?.statusMessage ?? null,
+        transactionStatus: queryResult?.transactionStatus ?? null,
+        amount: queryResult?.amount ?? null,
+      }),
+    );
     await orders.updateOne(
       { _id: order._id },
       {
         $set: {
           paymentStatus: status === "cancel" ? "cancelled" : "failed",
+          bkashLastError: {
+            callbackStatus: status || null,
+            statusCode: queryResult?.statusCode ?? null,
+            statusMessage: queryResult?.statusMessage ?? null,
+            transactionStatus: queryResult?.transactionStatus ?? null,
+            at: new Date(),
+          },
           updatedAt: new Date(),
         },
       },
